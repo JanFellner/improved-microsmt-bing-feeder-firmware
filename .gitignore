@@ -4,6 +4,7 @@
 keil/Objects/
 keil/Listings/
 keil/RTE/
+keil/DebugConfig/
 keil/*.uvguix.*
 keil/*.uvoptx
 keil/*.scvd
