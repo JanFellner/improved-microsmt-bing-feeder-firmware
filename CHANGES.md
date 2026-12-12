@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Sprocket motor stall protection
+
+- Previously the sprocket motor (and the worm motor with it) ran without any time limit until the configured number of PA3 sprocket sensor pulses arrived. A jammed tape or a faulty sensor could therefore keep the motor running in stall indefinitely.
+- New: the time since start / since the last counted PA3 pulse is monitored. If no pulse arrives within `SPROCKET_PULSE_TIMEOUT` (default 2000 ms), both motors are braked and the feeder goes into the BLOCKED state.
+- BLOCKED: LED blinks permanently (`BLOCKED_BLINK_TIME` 250 ms on / off), PA5 triggers, short press and long press are ignored. Only a power cycle clears it.
+- Build fails with `#error` if `SPROCKET_PULSE_TIMEOUT` is not larger than `BLANKING_TIME`.
+- Motor start is now fully atomic against the stall check.
+
 ## 1.0
 
 Changes vs. original MicroSMT V3.5 sources.

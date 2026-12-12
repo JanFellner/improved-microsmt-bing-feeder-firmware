@@ -19,6 +19,9 @@
 //    - Blanking : prevents false stop triggers for 120ms after start
 //    - Worm motor : starts with sprocket motor, runs X * WORM_RUN_FACTOR_PCT / 100
 //            (X = measured sprocket motor run time)
+//    - Stall protection : no PA3 pulse within SPROCKET_PULSE_TIMEOUT after
+//            start / last pulse -> both motors braked, feeder BLOCKED,
+//            LED blinks permanently, all triggers ignored until power cycle
 //  Note: PA3, PA4, PA5 use external pull-up resistors (no internal pull-up)
 // ============================================================
 
@@ -56,6 +59,18 @@
 // ===== Worm motor run time =====
 #define WORM_RUN_FACTOR_PCT  200   // Worm motor run time = sprocket motor run time X * factor / 100 (200 = 2.0x)
 #define WORM_MAX_RUN_TIME    20000 // Safety limit for worm motor total run time (ms)
+
+// ===== Sprocket motor stall protection =====
+// Max. time the sprocket motor may run without a valid PA3 (sprocket sensor) pulse.
+// Measured from sprocket start and restarted on every counted PA3 pulse.
+// On timeout: both motors braked, feeder locked (BLOCKED), LED blinks permanently
+// until power cycle. Must be larger than BLANKING_TIME + normal pulse interval.
+#define SPROCKET_PULSE_TIMEOUT  2000 // ms
+#define BLOCKED_BLINK_TIME      250  // LED on/off time in BLOCKED state (ms)
+
+#if SPROCKET_PULSE_TIMEOUT <= BLANKING_TIME
+    #error "SPROCKET_PULSE_TIMEOUT must be larger than BLANKING_TIME"
+#endif
 
 // ===== Key press duration macros =====
 #define SHORT_PRESS_TIME    1000 // Short press threshold 1 s
@@ -106,6 +121,10 @@ volatile uint32_t sprocketRunTime = 0;       // Last measured sprocket motor run
 volatile uint8_t  wormStopPending = 0;    // 1=worm motor running on, stop when wormRemaining reaches 0
 volatile uint32_t wormRemaining = 0;      // Remaining worm motor run-on time after sprocket motor stop (ms)
 
+// ===== Stall protection =====
+volatile uint32_t sprocketPulseTimer = 0; // ms since sprocket start / last counted PA3 pulse
+volatile uint8_t  feederBlocked = 0;      // 1=stall detected, motors off, locked until power cycle
+
 // ===== User configuration (read from Flash or defaults) =====
 UserConfig_t g_userConfig;
 
@@ -123,12 +142,43 @@ void Sprocket_Start(void);
 void Sprocket_Stop(void);
 void Worm_Run(void);
 void Worm_Brake(void);
+void Feeder_Block(void);
 
 // ===== SysTick interrupt (1ms interval) =====
 void SysTick_Handler(void)
 {
     msTicks++;
-    
+
+    // Sprocket motor stall protection: no PA3 pulse within SPROCKET_PULSE_TIMEOUT
+    if (sprocketRunning && !feederBlocked)
+    {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if (sprocketRunning && !feederBlocked)
+        {
+            sprocketPulseTimer++;
+            if (sprocketPulseTimer >= SPROCKET_PULSE_TIMEOUT)
+            {
+                Feeder_Block();
+            }
+        }
+        __set_PRIMASK(primask);
+    }
+
+    // BLOCKED state: LED blinks permanently
+    if (feederBlocked)
+    {
+        static uint32_t blockedBlinkTimer = 0;
+        if (++blockedBlinkTimer >= BLOCKED_BLINK_TIME)
+        {
+            blockedBlinkTimer = 0;
+            if (GPIO_ReadOutputDataBit(GPIOB, GPIO_Pin_5))
+                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED on
+            else
+                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED off
+        }
+    }
+
     // Worm motor run-on countdown (stop after X * factor)
     if (wormStopPending)
     {
@@ -367,7 +417,7 @@ void Start_LED_Flash(uint8_t count, uint16_t interval)
 // ===== Process LED flash state machine (called in main loop) =====
 void Process_LED_Flash(void)
 {
-    if (!ledFlashPending)
+    if (!ledFlashPending || feederBlocked)
         return;
     
     switch (ledFlashState)
@@ -436,7 +486,7 @@ void PA4_Key_Scan(void)
                     
                     // LED off while key is held (cancel running blink sequence)
                     ledFlashPending = 0;
-                    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+                    if (!feederBlocked) GPIO_SetBits(GPIOB, GPIO_Pin_5);
                 }
                 
                 // Detect rising edge: previously low, now high (key released)
@@ -476,7 +526,9 @@ void Process_LongPress(void)
     if (longPressTriggered)
     {
         longPressTriggered = 0;  // Clear flag
-        
+
+        if (feederBlocked) return;  // No config change while blocked
+
         // ===== Step PA3 count value (MIN..MAX, wraps around) =====
         if (g_userConfig.pa3CountValue >= PA3_COUNT_MAX)
         {
@@ -557,27 +609,31 @@ void Worm_Brake(void)
 // ===== Sprocket motor start =====
 void Sprocket_Start(void)
 {
-    GPIO_SetBits(GPIOA, GPIO_Pin_6);   // AIN1 high
-    GPIO_ResetBits(GPIOA, GPIO_Pin_7); // AIN2 low
-    GPIO_ResetBits(GPIOB, GPIO_Pin_5); // LED on (active low)
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();                   // Atomic vs. stall check in SysTick
     
-    // Start worm motor together with sprocket motor, start run time measurement
+    if (!feederBlocked)                // Locked after stall: no restart until power cycle
     {
-        uint32_t primask = __get_PRIMASK();
-        __disable_irq();
-        wormStopPending = 0;               // Cancel pending worm motor stop (new cycle)
+        sprocketPulseTimer = 0;        // Restart stall timeout
+        GPIO_SetBits(GPIOA, GPIO_Pin_6);   // AIN1 high
+        GPIO_ResetBits(GPIOA, GPIO_Pin_7); // AIN2 low
+        GPIO_ResetBits(GPIOB, GPIO_Pin_5); // LED on (active low)
+        
+        // Start worm motor together with sprocket motor, start run time measurement
+        wormStopPending = 0;           // Cancel pending worm motor stop (new cycle)
         Worm_Run();
-        if (!sprocketRunning)                // Measure from first start only
+        if (!sprocketRunning)          // Measure from first start only
         {
             sprocketStartTick = msTicks;
             sprocketRunning = 1;
         }
-        __set_PRIMASK(primask);
+        
+        // Enable PA3 counting (count value read from Flash)
+        pa3CountEnabled = 1;
+        pa3TriggerCount = 0;           // Reset count
     }
     
-    // Enable PA3 counting (count value read from Flash)
-    pa3CountEnabled = 1;
-    pa3TriggerCount = 0;  // Reset count
+    __set_PRIMASK(primask);
 }
 
 // ===== Sprocket motor stop =====
@@ -618,6 +674,21 @@ void Sprocket_Stop(void)
     // Reset PA3 count
     pa3TriggerCount = 0;
     pa3CountEnabled = 0;
+}
+
+// ===== Stall detected: stop both motors, lock feeder =====
+// Called from SysTick with interrupts masked. Stays locked until power cycle.
+void Feeder_Block(void)
+{
+    feederBlocked = 1;
+    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7); // Sprocket motor brake
+    wormStopPending = 0;
+    Worm_Brake();                                 // Worm motor brake
+    sprocketRunning = 0;
+    pa3TriggerCount = 0;
+    pa3CountEnabled = 0;
+    ledFlashPending = 0;                          // Cancel other LED sequences
+    GPIO_ResetBits(GPIOB, GPIO_Pin_5);            // LED on (blinking starts in SysTick)
 }
 
 // ===== EXTI configuration (PA3, PA5 - PA4 handled by timer scan) =====
@@ -743,7 +814,8 @@ void EXTI3_IRQHandler(void)
                 uint8_t requiredCount = g_userConfig.pa3CountValue;
                 
                 pa3TriggerCount++;
-                
+                sprocketPulseTimer = 0;  // Valid pulse: restart stall timeout
+
                 // Set value reached, stop sprocket motor
                 if (pa3TriggerCount >= requiredCount)
                 {
