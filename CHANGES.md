@@ -10,6 +10,16 @@
 - Build fails with `#error` if `SPROCKET_PULSE_TIMEOUT` is not larger than `BLANKING_TIME`.
 - Motor start is now fully atomic against the stall check.
 
+### No Standard Peripheral Library anymore
+
+- All ST Standard Peripheral Library calls (GPIO, RCC, EXTI, NVIC, Flash) replaced by direct register access via the CMSIS device header `stm32f10x.h`. Same behavior: same pins/modes, rising-edge EXTI on PA3/PA5, EXTI priority above SysTick, Flash page erase + half-word programming at `0x0800FC00`.
+- Reason: the SPL `misc.c` in `Keil.STM32F1xx_DFP` 2.4.1 does not compile with CMSIS-Core 6 (`NVIC->IP` was renamed to `IPR`). The firmware now builds with the current CMSIS pack (tested against CMSIS 6.4.0 headers) and still with CMSIS 5.
+- Only the RTE components **CMSIS:CORE** and **Device:Startup** are required.
+
+### Keil MDK project
+
+- `keil/bing_feeder.uvprojx` with targets *Feeder 8mm* and *Feeder 12-16-24mm* (defines `FEEDER_8MM` / `FEEDER_12_16_24MM`, `STM32F10X_MD`), output `keil/Objects/Feeder_8mm.hex` / `Feeder_12_16_24mm.hex`.
+
 ## 1.0
 
 Changes vs. original MicroSMT V3.5 sources.

@@ -25,9 +25,45 @@
 //  Note: PA3, PA4, PA5 use external pull-up resistors (no internal pull-up)
 // ============================================================
 
-#include "stm32f10x.h"
+#include "stm32f10x.h"   // CMSIS device header (no Standard Peripheral Library needed)
 #include <stdint.h>
-#include <string.h>
+
+// ===== Register-level helpers (replace ST Standard Peripheral Library) =====
+// Builds with CMSIS-Core 5 and 6; only CMSIS CORE + Device Startup are required.
+#define PIN(n)              ((uint16_t)(1U << (n)))
+
+static inline void    gpio_set(GPIO_TypeDef *port, uint16_t pins)   { port->BSRR = pins; }
+static inline void    gpio_reset(GPIO_TypeDef *port, uint16_t pins) { port->BRR  = pins; }
+static inline uint8_t gpio_read(GPIO_TypeDef *port, uint16_t pin)   { return (port->IDR & pin) ? 1U : 0U; }
+static inline uint8_t gpio_read_out(GPIO_TypeDef *port, uint16_t pin) { return (port->ODR & pin) ? 1U : 0U; }
+
+// Configure one pin: mode = 4-bit CNF/MODE value of CRL/CRH
+#define GPIO_CFG_OUT_PP_50MHZ   0x3U    // CNF=00 (push-pull), MODE=11 (50 MHz)
+#define GPIO_CFG_IN_FLOATING    0x4U    // CNF=01 (floating input), MODE=00
+static void gpio_config_pin(GPIO_TypeDef *port, uint8_t pin, uint32_t cfg)
+{
+    volatile uint32_t *cr = (pin < 8U) ? &port->CRL : &port->CRH;
+    uint32_t shift = (uint32_t)(pin & 7U) * 4U;
+    *cr = (*cr & ~(0xFUL << shift)) | (cfg << shift);
+}
+
+// Flash (STM32F1 reference manual RM0008, chapter "Embedded Flash memory")
+static void flash_unlock(void)
+{
+    if (FLASH->CR & FLASH_CR_LOCK)
+    {
+        FLASH->KEYR = FLASH_KEY1;
+        FLASH->KEYR = FLASH_KEY2;
+    }
+}
+static void flash_lock(void)          { FLASH->CR |= FLASH_CR_LOCK; }
+static void flash_wait_busy(void)     { while (FLASH->SR & FLASH_SR_BSY); }
+static uint8_t flash_take_error(void) // returns 1 on error, clears status flags
+{
+    uint32_t sr = FLASH->SR;
+    FLASH->SR = FLASH_SR_EOP | FLASH_SR_PGERR | FLASH_SR_WRPRTERR;
+    return (sr & (FLASH_SR_PGERR | FLASH_SR_WRPRTERR)) ? 1U : 0U;
+}
 
 // ===== Feeder variant =====
 #if defined(FEEDER_8MM) && defined(FEEDER_12_16_24MM)
@@ -172,10 +208,10 @@ void SysTick_Handler(void)
         if (++blockedBlinkTimer >= BLOCKED_BLINK_TIME)
         {
             blockedBlinkTimer = 0;
-            if (GPIO_ReadOutputDataBit(GPIOB, GPIO_Pin_5))
-                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED on
+            if (gpio_read_out(GPIOB, PIN(5)))
+                gpio_reset(GPIOB, PIN(5));  // LED on
             else
-                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED off
+                gpio_set(GPIOB, PIN(5));    // LED off
         }
     }
 
@@ -255,7 +291,7 @@ void delay_ms_with_flash(uint32_t ms)
     uint8_t ledState = 0;
     
     // Initial state: LED off
-    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    gpio_set(GPIOB, PIN(5));
     
     while (remaining > 0)
     {
@@ -265,11 +301,11 @@ void delay_ms_with_flash(uint32_t ms)
             ledState = !ledState;
             if (ledState)
             {
-                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // PB5 low -> LED on
+                gpio_reset(GPIOB, PIN(5));  // PB5 low -> LED on
             }
             else
             {
-                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // PB5 high -> LED off
+                gpio_set(GPIOB, PIN(5));    // PB5 high -> LED off
             }
             ledFlashCounter = LED_FLASH_INTERVAL;
         }
@@ -281,47 +317,52 @@ void delay_ms_with_flash(uint32_t ms)
     }
     
     // After delay, restore LED to off state
-    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    gpio_set(GPIOB, PIN(5));
 }
 
 // ===== Flash: erase page =====
 void Flash_ErasePage(uint32_t pageAddress)
 {
-    FLASH_Status flashStatus = FLASH_COMPLETE;
+    uint8_t error;
     
-    // Unlock Flash
-    FLASH_Unlock();
+    flash_unlock();
+    flash_wait_busy();
+    FLASH->CR |= FLASH_CR_PER;          // Page erase
+    FLASH->AR  = pageAddress;
+    FLASH->CR |= FLASH_CR_STRT;
+    flash_wait_busy();
+    FLASH->CR &= ~FLASH_CR_PER;
+    error = flash_take_error();
+    flash_lock();
     
-    // Erase page
-    flashStatus = FLASH_ErasePage(pageAddress);
-    
-    // Lock Flash
-    FLASH_Lock();
-    
-    // Check whether erase succeeded
-    if (flashStatus != FLASH_COMPLETE)
+    if (error)
     {
         // Erase failed, error handling can be added here
         while(1);
     }
 }
 
-// ===== Flash: write 32-bit word =====
+// ===== Flash: write 32-bit word (STM32F1 programs 16 bit at a time) =====
 void Flash_WriteData(uint32_t address, uint32_t data)
 {
-    FLASH_Status flashStatus = FLASH_COMPLETE;
+    uint8_t error;
     
-    // Unlock Flash
-    FLASH_Unlock();
+    flash_unlock();
+    flash_wait_busy();
+    FLASH->CR |= FLASH_CR_PG;           // Programming
+    *(volatile uint16_t *)address = (uint16_t)(data & 0xFFFFU);
+    flash_wait_busy();
+    error = flash_take_error();
+    if (!error)
+    {
+        *(volatile uint16_t *)(address + 2U) = (uint16_t)(data >> 16);
+        flash_wait_busy();
+        error = flash_take_error();
+    }
+    FLASH->CR &= ~FLASH_CR_PG;
+    flash_lock();
     
-    // Write data
-    flashStatus = FLASH_ProgramWord(address, data);
-    
-    // Lock Flash
-    FLASH_Lock();
-    
-    // Check whether write succeeded
-    if (flashStatus != FLASH_COMPLETE)
+    if (error)
     {
         // Write failed, error handling can be added here
         while(1);
@@ -339,7 +380,7 @@ uint8_t Flash_ReadConfig(void)
     {
         // Magic number correct, read configuration data
         UserConfig_t* pConfig = (UserConfig_t*)FLASH_USER_ADDR;
-        memcpy(&g_userConfig, pConfig, sizeof(UserConfig_t));
+        g_userConfig = *pConfig;
         
         // Verify count value is within valid range
         if (g_userConfig.pa3CountValue < PA3_COUNT_MIN || 
@@ -385,15 +426,15 @@ void LED_Indicate_PA3Count(void)
     uint8_t count = g_userConfig.pa3CountValue;
     
     // LED off
-    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    gpio_set(GPIOB, PIN(5));
     delay_ms_exact(500);
     
     // Blink 'count' times, LED_COUNT_BLINK_TIME on / off
     for (i = 0; i < count; i++)
     {
-        GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED on
+        gpio_reset(GPIOB, PIN(5));  // LED on
         delay_ms_exact(LED_COUNT_BLINK_TIME);
-        GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED off
+        gpio_set(GPIOB, PIN(5));    // LED off
         if (i < count - 1)
         {
             delay_ms_exact(LED_COUNT_BLINK_TIME);
@@ -423,7 +464,7 @@ void Process_LED_Flash(void)
     switch (ledFlashState)
     {
         case 0:  // Waiting to start
-            GPIO_SetBits(GPIOB, GPIO_Pin_5);  // Ensure LED off
+            gpio_set(GPIOB, PIN(5));  // Ensure LED off
             ledFlashTimer = 200;              // Initial wait 200 ms
             ledFlashState = 1;
             break;
@@ -431,7 +472,7 @@ void Process_LED_Flash(void)
         case 1:  // LED on
             if (ledFlashTimer == 0)
             {
-                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED on
+                gpio_reset(GPIOB, PIN(5));  // LED on
                 ledFlashTimer = ledFlashInterval;
                 ledFlashState = 2;
             }
@@ -440,7 +481,7 @@ void Process_LED_Flash(void)
         case 2:  // LED off
             if (ledFlashTimer == 0)
             {
-                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED off
+                gpio_set(GPIOB, PIN(5));    // LED off
                 ledFlashCount--;
                 
                 if (ledFlashCount > 0)
@@ -452,7 +493,7 @@ void Process_LED_Flash(void)
                 {
                     ledFlashPending = 0;  // Flashing complete
                     ledFlashState = 0;
-                    GPIO_SetBits(GPIOB, GPIO_Pin_5);  // Ensure LED off
+                    gpio_set(GPIOB, PIN(5));  // Ensure LED off
                 }
             }
             break;
@@ -466,7 +507,7 @@ void PA4_Key_Scan(void)
     static uint8_t lastStableState = 0;
     static uint8_t lastKeyState = 0;  // Previous confirmed state
     
-    uint8_t currentState = GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_4);
+    uint8_t currentState = gpio_read(GPIOA, PIN(4));
     
     // Debounce: current state equals stable state
     if (currentState == lastStableState)
@@ -478,7 +519,7 @@ void PA4_Key_Scan(void)
             {
                 // Stable state confirmed
                 // Detect falling edge: previously high, now low (key pressed)
-                if ((lastKeyState == Bit_SET) && (currentState == Bit_RESET))
+                if ((lastKeyState == 1U) && (currentState == 0U))
                 {
                     // Key pressed, start timing
                     pa4PressFlag = 1;
@@ -486,11 +527,11 @@ void PA4_Key_Scan(void)
                     
                     // LED off while key is held (cancel running blink sequence)
                     ledFlashPending = 0;
-                    if (!feederBlocked) GPIO_SetBits(GPIOB, GPIO_Pin_5);
+                    if (!feederBlocked) gpio_set(GPIOB, PIN(5));
                 }
                 
                 // Detect rising edge: previously low, now high (key released)
-                if ((lastKeyState == Bit_RESET) && (currentState == Bit_SET))
+                if ((lastKeyState == 0U) && (currentState == 1U))
                 {
                     // Key released
                     if (pa4PressFlag)
@@ -560,50 +601,44 @@ void Process_LongPress(void)
 // ===== GPIO configuration =====
 void GPIO_Config(void)
 {
-    GPIO_InitTypeDef GPIO_InitStructure;
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_AFIO, ENABLE);
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
+    uint8_t pin;
+    
+    // Clocks for GPIOA, GPIOB and AFIO (needed for EXTI line mapping)
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_IOPBEN | RCC_APB2ENR_AFIOEN;
 
     // PA8, PA12 as worm motor drive outputs
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_8 | GPIO_Pin_12;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    gpio_config_pin(GPIOA, 8,  GPIO_CFG_OUT_PP_50MHZ);
+    gpio_config_pin(GPIOA, 12, GPIO_CFG_OUT_PP_50MHZ);
 
     // PA6, PA7 as sprocket motor drive outputs (AIN1, AIN2)
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6 | GPIO_Pin_7;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    gpio_config_pin(GPIOA, 6, GPIO_CFG_OUT_PP_50MHZ);
+    gpio_config_pin(GPIOA, 7, GPIO_CFG_OUT_PP_50MHZ);
 
     // PB5 as LED output (active low)
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOB, &GPIO_InitStructure);
+    gpio_config_pin(GPIOB, 5, GPIO_CFG_OUT_PP_50MHZ);
 
-    // PA5, PA3, PA4 as inputs with EXTERNAL pull-up (floating input mode)
+    // PA3, PA4, PA5 as inputs with EXTERNAL pull-up (floating input mode)
     // Internal pull-up resistors are disabled - use external pull-up resistors
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5 | GPIO_Pin_3 | GPIO_Pin_4;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    for (pin = 3; pin <= 5; pin++)
+    {
+        gpio_config_pin(GPIOA, pin, GPIO_CFG_IN_FLOATING);
+    }
 
     // Initial worm motor outputs low
-    GPIO_ResetBits(GPIOA, GPIO_Pin_8 | GPIO_Pin_12);
+    gpio_reset(GPIOA, PIN(8) | PIN(12));
 }
 
 // ===== Worm motor run =====
 void Worm_Run(void)
 {
-    GPIO_SetBits(GPIOA, GPIO_Pin_12);  // worm motor IN1 high
-    GPIO_ResetBits(GPIOA, GPIO_Pin_8); // worm motor IN2 low
+    gpio_set(GPIOA, PIN(12));  // worm motor IN1 high
+    gpio_reset(GPIOA, PIN(8)); // worm motor IN2 low
 }
 
 // ===== Worm motor brake =====
 void Worm_Brake(void)
 {
-    GPIO_SetBits(GPIOA, GPIO_Pin_12 | GPIO_Pin_8); // brake (both high)
+    gpio_set(GPIOA, PIN(12) | PIN(8)); // brake (both high)
 }
 
 // ===== Sprocket motor start =====
@@ -615,9 +650,9 @@ void Sprocket_Start(void)
     if (!feederBlocked)                // Locked after stall: no restart until power cycle
     {
         sprocketPulseTimer = 0;        // Restart stall timeout
-        GPIO_SetBits(GPIOA, GPIO_Pin_6);   // AIN1 high
-        GPIO_ResetBits(GPIOA, GPIO_Pin_7); // AIN2 low
-        GPIO_ResetBits(GPIOB, GPIO_Pin_5); // LED on (active low)
+        gpio_set(GPIOA, PIN(6));   // AIN1 high
+        gpio_reset(GPIOA, PIN(7)); // AIN2 low
+        gpio_reset(GPIOB, PIN(5)); // LED on (active low)
         
         // Start worm motor together with sprocket motor, start run time measurement
         wormStopPending = 0;           // Cancel pending worm motor stop (new cycle)
@@ -639,8 +674,8 @@ void Sprocket_Start(void)
 // ===== Sprocket motor stop =====
 void Sprocket_Stop(void)
 {
-    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7); // brake (AIN1 = AIN2 = high)
-    GPIO_SetBits(GPIOB, GPIO_Pin_5);              // LED off
+    gpio_set(GPIOA, PIN(6) | PIN(7)); // brake (AIN1 = AIN2 = high)
+    gpio_set(GPIOB, PIN(5));              // LED off
     
     // Measure sprocket motor run time X, worm motor runs on until X * factor
     {
@@ -681,49 +716,37 @@ void Sprocket_Stop(void)
 void Feeder_Block(void)
 {
     feederBlocked = 1;
-    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7); // Sprocket motor brake
+    gpio_set(GPIOA, PIN(6) | PIN(7)); // Sprocket motor brake
     wormStopPending = 0;
     Worm_Brake();                                 // Worm motor brake
     sprocketRunning = 0;
     pa3TriggerCount = 0;
     pa3CountEnabled = 0;
     ledFlashPending = 0;                          // Cancel other LED sequences
-    GPIO_ResetBits(GPIOB, GPIO_Pin_5);            // LED on (blinking starts in SysTick)
+    gpio_reset(GPIOB, PIN(5));            // LED on (blinking starts in SysTick)
 }
 
 // ===== EXTI configuration (PA3, PA5 - PA4 handled by timer scan) =====
 void EXTI_Config(void)
 {
-    EXTI_InitTypeDef EXTI_InitStructure;
-    NVIC_InitTypeDef NVIC_InitStructure;
+    // Map EXTI3 and EXTI5 to port A (AFIO_EXTICR1 bits 15:12, AFIO_EXTICR2 bits 7:4)
+    AFIO->EXTICR[0] &= ~AFIO_EXTICR1_EXTI3;
+    AFIO->EXTICR[1] &= ~AFIO_EXTICR2_EXTI5;
 
-    // ---- PA5 interrupt (start trigger) ----
-    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource5);
-    EXTI_InitStructure.EXTI_Line = EXTI_Line5;
-    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
-    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
-    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
-    EXTI_Init(&EXTI_InitStructure);
+    // PA3 (stop trigger) and PA5 (start trigger): rising edge, interrupt mode
+    EXTI->FTSR &= ~(EXTI_FTSR_TR3 | EXTI_FTSR_TR5);
+    EXTI->RTSR |=  (EXTI_RTSR_TR3 | EXTI_RTSR_TR5);
+    EXTI->EMR  &= ~(EXTI_EMR_MR3  | EXTI_EMR_MR5);
+    EXTI->PR    =  (EXTI_PR_PR3   | EXTI_PR_PR5);   // Clear stale pending flags
+    EXTI->IMR  |=  (EXTI_IMR_MR3  | EXTI_IMR_MR5);
 
-    NVIC_InitStructure.NVIC_IRQChannel = EXTI9_5_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
-    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
-    NVIC_Init(&NVIC_InitStructure);
+    // Priority 1 (higher than SysTick 0x0F), enable in NVIC
+    NVIC_SetPriority(EXTI9_5_IRQn, 1);
+    NVIC_EnableIRQ(EXTI9_5_IRQn);
+    NVIC_SetPriority(EXTI3_IRQn, 1);
+    NVIC_EnableIRQ(EXTI3_IRQn);
 
-    // ---- PA3 interrupt (stop trigger) ----
-    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource3);
-    EXTI_InitStructure.EXTI_Line = EXTI_Line3;
-    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
-    EXTI_Init(&EXTI_InitStructure);
-
-    NVIC_InitStructure.NVIC_IRQChannel = EXTI3_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
-    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
-    NVIC_Init(&NVIC_InitStructure);
-
-    // ---- PA4 interrupt removed - now handled by timer scan ----
+    // ---- PA4 handled by timer scan, no interrupt ----
 }
 
 // ===== Main program =====
@@ -742,10 +765,10 @@ int main(void)
     LED_Indicate_PA3Count();
 
     // Initial state: sprocket motor stopped, LED off
-    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7);
-    GPIO_SetBits(GPIOB, GPIO_Pin_5);    // PB5 high -> LED off
-    GPIO_SetBits(GPIOA, GPIO_Pin_12);
-    GPIO_SetBits(GPIOA, GPIO_Pin_8);
+    gpio_set(GPIOA, PIN(6) | PIN(7));
+    gpio_set(GPIOB, PIN(5));    // PB5 high -> LED off
+    gpio_set(GPIOA, PIN(12));
+    gpio_set(GPIOA, PIN(8));
 
     // Start worm motor (auxiliary pulse, 5 s) - LED flashes fast
     Worm_Run();
@@ -789,21 +812,21 @@ int main(void)
 // ===== PA5 interrupt handler (start sprocket motor) =====
 void EXTI9_5_IRQHandler(void)
 {
-    if (EXTI_GetITStatus(EXTI_Line5) != RESET)
+    if (EXTI->PR & EXTI_PR_PR5)
     {
         if (encoderMute == 0)
         {
             Sprocket_Start();
             encoderMute = 1;      // Enter blanking period
         }
-        EXTI_ClearITPendingBit(EXTI_Line5);
+        EXTI->PR = EXTI_PR_PR5;       // Clear pending (write 1)
     }
 }
 
 // ===== PA3 interrupt handler (stop sprocket motor) =====
 void EXTI3_IRQHandler(void)
 {
-    if (EXTI_GetITStatus(EXTI_Line3) != RESET)
+    if (EXTI->PR & EXTI_PR_PR3)
     {
         // Only execute stop when not in blanking period
         if (encoderMute == 0)
@@ -825,6 +848,6 @@ void EXTI3_IRQHandler(void)
                 }
             }
         }
-        EXTI_ClearITPendingBit(EXTI_Line3);
+        EXTI->PR = EXTI_PR_PR3;       // Clear pending (write 1)
     }
 }

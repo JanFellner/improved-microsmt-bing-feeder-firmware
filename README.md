@@ -16,7 +16,13 @@ Flash with ST-Link.
 
 ## Building
 
-Source: `src/bing_feeder_V3-1102.c` (one file for both variants).
+Source: `src/bing_feeder_V3-1102.c` (one file for both variants). Plain CMSIS register access, no ST Standard Peripheral Library needed.
+
+### Keil MDK
+
+Open `keil/bing_feeder.uvprojx` (requires packs `Keil::STM32F1xx_DFP` and `ARM::CMSIS`, CMSIS 5 or 6). Select target *Feeder 8mm* or *Feeder 12-16-24mm*, build with F7 (or *Project → Batch Build* for both). Output: `keil/Objects/*.hex`.
+
+### Other toolchains
 
 Set exactly one variant as compiler preprocessor define:
 
@@ -25,7 +31,7 @@ Set exactly one variant as compiler preprocessor define:
 | `FEEDER_8MM` | 8 mm | 1..2 |
 | `FEEDER_12_16_24MM` | 12/16/24 mm | 1..6 |
 
-The build stops with `#error` if none or both are defined.
+Also define `STM32F10X_MD`. The build stops with `#error` if none or both feeder defines are set.
 
 ## Main changes vs. original
 
