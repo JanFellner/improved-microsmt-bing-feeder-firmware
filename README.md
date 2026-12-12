@@ -1,0 +1,41 @@
+# Improved MicroSMT Bing feeder firmware
+
+Improved firmware for the MicroSMT **Bing feeder** (STM32F103C8T6) used with the MicroSMT PnP V3.
+Based on the original MicroSMT V3.5 sources (`bing feeder V3-8mm-1102` and `bing feeder V3-12-16-24mm-1102`) from [microsmt/Bing-feeder](https://github.com/microsmt/Bing-feeder).
+
+Current version: **1.0**
+
+## Download
+
+Prebuilt `.hex` files for both variants are attached to the [releases](../../releases):
+
+- `Feeder_8mm_v1.0.hex` – 8 mm feeder
+- `Feeder_12_16_24mm_v1.0.hex` – 12/16/24 mm feeder
+
+Flash with ST-Link.
+
+## Building
+
+Source: `src/bing_feeder_V3-1102.c` (one file for both variants).
+
+Set exactly one variant as compiler preprocessor define:
+
+| Define | Feeder | PA3 count range |
+|---|---|---|
+| `FEEDER_8MM` | 8 mm | 1..2 |
+| `FEEDER_12_16_24MM` | 12/16/24 mm | 1..6 |
+
+The build stops with `#error` if none or both are defined.
+
+## Main changes vs. original
+
+- Chinese comments translated to English, MicroSMT motor naming (sprocket / worm)
+- Worm motor runs together with the sprocket motor for `WORM_RUN_FACTOR_PCT` % of the measured sprocket run time (default 200 %, capped by `WORM_MAX_RUN_TIME`)
+- Identical button handling, LED feedback and Flash storage on both variants
+- Fixes: counting off-by-one and out-of-range Flash address (`0x08010100`) in the 12/16/24 mm firmware
+
+Details: [CHANGES.md](CHANGES.md)
+
+## License
+
+MIT, see [LICENSE](LICENSE). Original firmware © 2025 microsmt (MIT).
