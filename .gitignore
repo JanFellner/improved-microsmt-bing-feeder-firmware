@@ -1,1 +1,12 @@
 *.hex
+
+# Keil build output / user files
+keil/Objects/
+keil/Listings/
+keil/RTE/
+keil/DebugConfig/
+keil/*.uvguix.*
+keil/*.uvoptx
+keil/*.scvd
+keil/JLinkLog.txt
+keil/EventRecorderStub.scvd
