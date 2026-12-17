@@ -3,14 +3,14 @@
 Improved firmware for the MicroSMT **Bing feeder** (STM32F103C8T6) used with the MicroSMT PnP V3.
 Based on the original MicroSMT V3.5 sources (`bing feeder V3-8mm-1102` and `bing feeder V3-12-16-24mm-1102`) from [microsmt/Bing-feeder](https://github.com/microsmt/Bing-feeder).
 
-Current version: **1.0**
+Current version: **1.1**
 
 ## Download
 
 Prebuilt `.hex` files for both variants are attached to the [releases](../../releases):
 
-- `Feeder_8mm_v1.0.hex` – 8 mm feeder
-- `Feeder_12_16_24mm_v1.0.hex` – 12/16/24 mm feeder
+- `Feeder_8mm_v1.1.hex` – 8 mm feeder
+- `Feeder_12_16_24mm_v1.1.hex` – 12/16/24 mm feeder
 
 Flash with ST-Link.
 

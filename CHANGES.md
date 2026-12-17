@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1
 
 ### Sprocket motor stall protection
 
