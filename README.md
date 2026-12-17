@@ -39,6 +39,8 @@ Also define `STM32F10X_MD`. The build stops with `#error` if none or both feeder
 - Worm motor runs together with the sprocket motor for `WORM_RUN_FACTOR_PCT` % of the measured sprocket run time (default 200 %, capped by `WORM_MAX_RUN_TIME`)
 - Identical button handling, LED feedback and Flash storage on both variants
 - Fixes: counting off-by-one and out-of-range Flash address (`0x08010100`) in the 12/16/24 mm firmware
+- Sprocket motor stall protection: if no sprocket sensor (PA3) pulse arrives within `SPROCKET_PULSE_TIMEOUT` (2 s), both motors are braked and the feeder is locked (LED blinks permanently, all triggers ignored) until power cycle
+- No ST Standard Peripheral Library anymore: plain CMSIS register access, builds with CMSIS 5 and 6
 
 Details: [CHANGES.md](CHANGES.md)
 
