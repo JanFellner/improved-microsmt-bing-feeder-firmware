@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2
+
+### Bug fix: trigger during power-up could block the feeder
+
+- A start trigger (PA5) during the power-up sequence started the sprocket motor, but the PA3 sprocket sensor pulses were ignored until the sequence had finished. The motor did not stop at the configured step count, and in 1.1 the stall protection could put the feeder into the BLOCKED state.
+- PA5 and PA3 are now enabled only after the LED indication (2.6 s after power-up for version 1.2). Earlier triggers are ignored.
+- A feed during the power-up pulse takes over the worm motor. It is no longer cut short when the pulse ends (known limitation of 1.0).
+
+### Firmware version shown by LED at power-up
+
+- After power-up the LED blinks the firmware version: long blinks (0.8 s) = major, short blinks (0.2 s) = minor. Version 1.2 = 1 × long, 2 × short. A minor version of 0 has no short blink.
+- The stored step count is no longer shown at power-up. It is blinked only when it is changed (long press), as before.
+- The version is set in the source by `FW_VERSION_MAJOR` / `FW_VERSION_MINOR` and must be raised before building the next release.
+
+### Tape is tensioned while the LED blinks
+
+- The 5 s worm motor pulse starts immediately at power-up and runs in parallel to the LED indication instead of after it. The fast LED flashing during the pulse is gone.
+
 ## 1.1
 
 ### Sprocket motor stall protection
