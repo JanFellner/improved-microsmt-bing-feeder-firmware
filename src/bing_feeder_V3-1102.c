@@ -14,7 +14,10 @@
 //            (PA3_COUNT_MIN..PA3_COUNT_MAX, wraps around), stored in Flash,
 //            takes effect immediately; LED goes off on key press, after 3 s
 //            (key still held) LED blinks the new value (n blinks = value n)
-//    - Power-up : LED blinks the stored PA3 count value
+//    - Power-up : LED blinks the firmware version (n long = major, n short = minor);
+//            the worm motor tensions the tape meanwhile (START_PULSE_TIME);
+//            PA3/PA5 are enabled after the blinking. The PA3 count value is shown
+//            only when it is changed (long press)
 //    - Counting logic : stops sprocket motor when PA3 count >= stored value
 //    - Blanking : prevents false stop triggers for 120ms after start
 //    - Worm motor : starts with sprocket motor, runs X * WORM_RUN_FACTOR_PCT / 100
@@ -76,6 +79,13 @@ static uint8_t flash_take_error(void) // returns 1 on error, clears status flags
     #error "Define FEEDER_8MM or FEEDER_12_16_24MM (compiler preprocessor symbols)"
 #endif
 
+// ===== Firmware version =====
+// Shown by the LED at power-up: FW_VERSION_MAJOR long blinks, then
+// FW_VERSION_MINOR short blinks (minor 0 = no short blink).
+// Set to the version of the NEXT release before building the release .hex files.
+#define FW_VERSION_MAJOR    1
+#define FW_VERSION_MINOR    2
+
 // ===== Compiler optimization control =====
 #if defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050)
     #define NO_OPTIMIZE __attribute__((optnone))
@@ -89,8 +99,10 @@ static uint8_t flash_take_error(void) // returns 1 on error, clears status flags
 #define PA4_MIN_INTERVAL    300  // Minimum trigger interval (ms)
 #define BLANKING_TIME       120  // Blanking time (ms)
 #define START_PULSE_TIME    5000 // Worm motor start pulse time (ms) - 5 s
-#define LED_FLASH_INTERVAL  100  // LED flash interval (ms) - 100 ms fast flash (5 Hz)
 #define LED_COUNT_BLINK_TIME 400 // LED on/off time when blinking a value (ms)
+#define LED_VERSION_LONG_TIME  800  // LED on time per major version blink (ms)
+#define LED_VERSION_SHORT_TIME 200  // LED on time per minor version blink (ms)
+#define LED_VERSION_GAP_TIME   300  // LED off time after each version blink (ms)
 
 // ===== Worm motor run time =====
 #define WORM_RUN_FACTOR_PCT  200   // Worm motor run time = sprocket motor run time X * factor / 100 (200 = 2.0x)
@@ -133,7 +145,6 @@ volatile uint8_t encoderMute = 0;        // 1=blanking active, 0=allowed
 volatile uint32_t sysTickCounter = 0;    // SysTick counter for delay
 volatile uint8_t pa4KeyPressed = 0;      // PA4 short press event flag
 volatile uint32_t pa4TriggerMute = 0;    // PA4 trigger cooldown timer (300 ms)
-volatile uint32_t ledFlashCounter = 0;   // LED flash counter
 
 // ===== Additional variables =====
 volatile uint8_t pa4PressFlag = 0;       // PA4 key pressed flag (for long press detection)
@@ -170,7 +181,7 @@ uint8_t Flash_ReadConfig(void);
 void Flash_SaveConfig(void);
 void Flash_ErasePage(uint32_t pageAddress);
 void Flash_WriteData(uint32_t address, uint32_t data);
-void LED_Indicate_PA3Count(void);
+void LED_Indicate_Version(void);
 void Process_LongPress(void);
 void Process_LED_Flash(void);
 void Start_LED_Flash(uint8_t count, uint16_t interval);
@@ -237,9 +248,6 @@ void SysTick_Handler(void)
     // PA4 trigger cooldown countdown
     if (pa4TriggerMute > 0) pa4TriggerMute--;
     
-    // LED flash timer (for fast flashing)
-    if (ledFlashCounter > 0) ledFlashCounter--;
-    
     // LED flash state machine timer
     if (ledFlashPending && ledFlashTimer > 0)
     {
@@ -282,42 +290,6 @@ void delay_ms_exact(uint32_t ms)
 {
     sysTickCounter = ms;
     while (sysTickCounter != 0);
-}
-
-// ===== SysTick-based delay with LED flashing (for start pulse) =====
-void delay_ms_with_flash(uint32_t ms)
-{
-    uint32_t remaining = ms;
-    uint8_t ledState = 0;
-    
-    // Initial state: LED off
-    gpio_set(GPIOB, PIN(5));
-    
-    while (remaining > 0)
-    {
-        // Toggle LED state every LED_FLASH_INTERVAL ms
-        if (ledFlashCounter == 0)
-        {
-            ledState = !ledState;
-            if (ledState)
-            {
-                gpio_reset(GPIOB, PIN(5));  // PB5 low -> LED on
-            }
-            else
-            {
-                gpio_set(GPIOB, PIN(5));    // PB5 high -> LED off
-            }
-            ledFlashCounter = LED_FLASH_INTERVAL;
-        }
-        
-        // Wait 1 ms
-        sysTickCounter = 1;
-        while (sysTickCounter != 0);
-        remaining--;
-    }
-    
-    // After delay, restore LED to off state
-    gpio_set(GPIOB, PIN(5));
 }
 
 // ===== Flash: erase page =====
@@ -419,30 +391,28 @@ void Flash_SaveConfig(void)
     // Reserved field need not be written, since it is initialized to 0
 }
 
-// ===== LED indicates PA3 count value (slow indication at power-up) =====
-void LED_Indicate_PA3Count(void)
+// ===== Blink LED 'count' times (blocking), LED is off afterwards =====
+static void led_blink_blocking(uint8_t count, uint32_t onTime, uint32_t offTime)
 {
-    uint8_t i;
-    uint8_t count = g_userConfig.pa3CountValue;
-    
+    while (count > 0)
+    {
+        gpio_reset(GPIOB, PIN(5));  // LED on
+        delay_ms_exact(onTime);
+        gpio_set(GPIOB, PIN(5));    // LED off
+        delay_ms_exact(offTime);
+        count--;
+    }
+}
+
+// ===== LED indicates firmware version at power-up (long = major, short = minor) =====
+void LED_Indicate_Version(void)
+{
     // LED off
     gpio_set(GPIOB, PIN(5));
     delay_ms_exact(500);
     
-    // Blink 'count' times, LED_COUNT_BLINK_TIME on / off
-    for (i = 0; i < count; i++)
-    {
-        gpio_reset(GPIOB, PIN(5));  // LED on
-        delay_ms_exact(LED_COUNT_BLINK_TIME);
-        gpio_set(GPIOB, PIN(5));    // LED off
-        if (i < count - 1)
-        {
-            delay_ms_exact(LED_COUNT_BLINK_TIME);
-        }
-    }
-    
-    // Extra delay so the user can see it clearly
-    delay_ms_exact(500);
+    led_blink_blocking(FW_VERSION_MAJOR, LED_VERSION_LONG_TIME,  LED_VERSION_GAP_TIME);
+    led_blink_blocking(FW_VERSION_MINOR, LED_VERSION_SHORT_TIME, LED_VERSION_GAP_TIME);
 }
 
 // ===== Start LED flashing (processed in main loop) =====
@@ -756,24 +726,25 @@ int main(void)
     SysTick_Init();      // Start SysTick for all delay functions
 
     GPIO_Config();
-    EXTI_Config();
 
     // ===== Read configuration from Flash =====
     Flash_ReadConfig();
-    
-    // At power-up, indicate current PA3 count value (slow flashing)
-    LED_Indicate_PA3Count();
 
-    // Initial state: sprocket motor stopped, LED off
+    // Initial state: sprocket motor stopped (brake)
     gpio_set(GPIOA, PIN(6) | PIN(7));
-    gpio_set(GPIOB, PIN(5));    // PB5 high -> LED off
-    gpio_set(GPIOA, PIN(12));
-    gpio_set(GPIOA, PIN(8));
 
-    // Start worm motor (auxiliary pulse, 5 s) - LED flashes fast
+    // Tension the tape: worm motor start pulse runs in parallel to the LED
+    // indication, SysTick brakes the motor after START_PULSE_TIME
     Worm_Run();
-    delay_ms_with_flash(START_PULSE_TIME);  // 5 s delay, LED flashes fast meanwhile
-    Worm_Brake();
+    wormRemaining = START_PULSE_TIME;
+    wormStopPending = 1;
+
+    // Indicate firmware version
+    LED_Indicate_Version();
+
+    // Enable triggers only now: a feed started during the blocking LED indication
+    // would stay in the blanking period and run into the stall protection
+    EXTI_Config();
 
     while (1)
     {
